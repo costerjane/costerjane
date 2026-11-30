@@ -196,7 +196,7 @@ def plot_tid_average_map(
     vmin: float = -0.2,
     vmax: float = 0.2,
     central_longitude: float = -90.0,
-    marker_size: float = 55.0,
+    marker_size: float = 100.0,
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
@@ -354,7 +354,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--marker-size",
         type=float,
-        default=55.0,
+        default=100.0,
         help="Scatter marker size for averaged grid cells (matplotlib s)",
     )
     p.add_argument(
