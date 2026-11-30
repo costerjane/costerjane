@@ -133,8 +133,8 @@ def load_window(
 def average_on_grid(
     points: np.ndarray,
     *,
-    dlat: float = 0.5,
-    dlon: float = 0.5,
+    dlat: float = 3.0,
+    dlon: float = 3.0,
     min_count: int = 3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Mean-average dTEC on a regular lat/lon grid.
@@ -196,7 +196,7 @@ def plot_tid_average_map(
     vmin: float = -0.2,
     vmax: float = 0.2,
     central_longitude: float = -90.0,
-    marker_size: float = 100.0,
+    marker_size: float = 36.0,
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
@@ -275,9 +275,11 @@ def plot_tid_average_map(
     cbar.set_label(r"Mean $\Delta$TEC (TECU)", fontsize=11)
 
     proj_note = "Mollweide" if use_mollweide else "Plate Carrée"
+    dlat = float(np.diff(lat_edges[:2])[0]) if lat_edges.size > 1 else 0.0
+    dlon = float(np.diff(lon_edges[:2])[0]) if lon_edges.size > 1 else 0.0
     title = (
         f"GNSS differential TEC (TID) — {minutes_label(t0, t1)} average"
-        f"  ({proj_note})\n"
+        f"  ({proj_note}, {dlat:g}°×{dlon:g}° bins)\n"
         f"{t0:%Y-%m-%d %H:%M}–{t1:%H:%M} UT  ·  "
         f"{n_points:,} pierce points → {n_cells:,} grid cells"
     )
@@ -329,8 +331,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="Averaging window length in minutes (default 5)",
     )
-    p.add_argument("--dlat", type=float, default=0.5, help="Latitude bin size (deg)")
-    p.add_argument("--dlon", type=float, default=0.5, help="Longitude bin size (deg)")
+    p.add_argument("--dlat", type=float, default=3.0, help="Latitude bin size (deg)")
+    p.add_argument("--dlon", type=float, default=3.0, help="Longitude bin size (deg)")
     p.add_argument(
         "--min-count",
         type=int,
@@ -354,7 +356,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--marker-size",
         type=float,
-        default=100.0,
+        default=36.0,
         help="Scatter marker size for averaged grid cells (matplotlib s)",
     )
     p.add_argument(
@@ -408,7 +410,11 @@ def main(argv: list[str] | None = None) -> int:
         out_path = args.out
     else:
         stamp = f"{t0:%Y%m%d_%H%M}-{t1:%H%M}"
-        out_path = args.outdir / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{args.region}.png"
+        bin_tag = f"{args.dlat:g}x{args.dlon:g}deg"
+        out_path = (
+            args.outdir
+            / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.region}.png"
+        )
 
     written = plot_tid_average_map(
         lon_edges,
