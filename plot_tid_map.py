@@ -343,6 +343,7 @@ def plot_tid_average_map(
             Lat[ok],
             c=mean_grid[ok],
             s=marker_size,
+            marker="s",
             transform=ccrs.PlateCarree(),
             cmap="RdYlBu_r",
             norm=norm,
@@ -351,7 +352,7 @@ def plot_tid_average_map(
             alpha=0.95,
             zorder=2,
         )
-        render_note = "bin-center dots"
+        render_note = "bin-center squares"
 
     try:
         ax.add_feature(Nightshade(t0.replace(tzinfo=None), alpha=0.18), zorder=4)
@@ -461,7 +462,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--style",
         choices=("smooth", "dots"),
         default="dots",
-        help="dots = discrete bin markers (default); smooth = blended field",
+        help="dots = discrete square bin markers (default); smooth = blended field",
     )
     p.add_argument(
         "--fine-deg",
