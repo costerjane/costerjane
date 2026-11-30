@@ -27,6 +27,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from cartopy.feature.nightshade import Nightshade
 from matplotlib.colors import TwoSlopeNorm
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter
+from scipy.spatial import cKDTree
 from scipy.stats import binned_statistic_2d
 
 # Column layout of the ``tecs`` dataset (float32, N x 10).
@@ -169,6 +172,69 @@ def average_on_grid(
     return lon_edges, lat_edges, mean, count.astype(np.int32)
 
 
+def _nan_gaussian(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian smooth that ignores NaNs (normalized by weight)."""
+    if sigma <= 0:
+        return arr.copy()
+    mask = np.isfinite(arr)
+    filled = np.where(mask, arr, 0.0)
+    weight = mask.astype(np.float64)
+    sm = gaussian_filter(filled, sigma=sigma, mode="nearest")
+    sw = gaussian_filter(weight, sigma=sigma, mode="nearest")
+    out = sm / np.maximum(sw, 1e-12)
+    out[sw < 0.05] = np.nan
+    return out
+
+
+def smooth_mean_field(
+    lon_edges: np.ndarray,
+    lat_edges: np.ndarray,
+    mean_grid: np.ndarray,
+    *,
+    fine_deg: float = 0.5,
+    smooth_sigma_deg: float = 1.5,
+    max_gap_deg: float = 4.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Interpolate coarse bin means onto a finer grid and lightly blur.
+
+    Returns fine ``lon_edges``, ``lat_edges``, and a smoothed mean array
+    shaped ``(n_lat_fine, n_lon_fine)``.  Empty ocean/gaps stay NaN so
+    color does not bleed across continents with no data.
+    """
+    lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
+    lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
+    Lon, Lat = np.meshgrid(lon_c, lat_c)
+    ok = np.isfinite(mean_grid)
+    if not np.any(ok):
+        lon_e = np.arange(-180.0, 180.0 + fine_deg, fine_deg)
+        lat_e = np.arange(-90.0, 90.0 + fine_deg, fine_deg)
+        empty = np.full((lat_e.size - 1, lon_e.size - 1), np.nan)
+        return lon_e, lat_e, empty
+
+    pts = np.column_stack([Lon[ok].ravel(), Lat[ok].ravel()])
+    vals = mean_grid[ok].ravel()
+
+    lon_e = np.arange(-180.0, 180.0 + fine_deg * 0.5, fine_deg)
+    lat_e = np.arange(-90.0, 90.0 + fine_deg * 0.5, fine_deg)
+    flon_c = 0.5 * (lon_e[:-1] + lon_e[1:])
+    flat_c = 0.5 * (lat_e[:-1] + lat_e[1:])
+    FLon, FLat = np.meshgrid(flon_c, flat_c)
+
+    interp = griddata(pts, vals, (FLon, FLat), method="linear")
+    tree = cKDTree(pts)
+    dist, _ = tree.query(np.column_stack([FLon.ravel(), FLat.ravel()]), k=1)
+    dist = dist.reshape(FLon.shape)
+    too_far = dist > max_gap_deg
+    interp[too_far] = np.nan
+
+    if smooth_sigma_deg > 0:
+        sigma_pix = smooth_sigma_deg / fine_deg
+        interp = _nan_gaussian(interp, sigma_pix)
+        interp[too_far] = np.nan
+
+    return lon_e, lat_e, interp
+
+
 def _extent_for_region(region: str) -> list[float] | None:
     region = region.lower()
     if region in ("global", "globe", "world"):
@@ -197,12 +263,19 @@ def plot_tid_average_map(
     vmax: float = 0.2,
     central_longitude: float = -90.0,
     marker_size: float = 36.0,
+    style: str = "smooth",
+    fine_deg: float = 0.5,
+    smooth_sigma_deg: float = 1.5,
+    max_gap_deg: float = 4.5,
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
     Wide views (global / Americas / NH) use equal-area Mollweide so high
     latitudes are not artificially stretched.  CONUS stays Plate Carrée.
-    Filled cells are drawn as large scatter dots (not tiny pcolormesh tiles).
+
+    ``style="smooth"`` (default) interpolates bin means onto a finer grid
+    and Gaussian-blurs so neighboring cells blend.  ``style="dots"`` keeps
+    discrete scatter markers at bin centers.
     """
     region_l = region.lower()
     use_mollweide = region_l in (
@@ -237,24 +310,49 @@ def plot_tid_average_map(
     ax.coastlines(resolution="50m", linewidth=0.6, color="0.2", zorder=3)
     ax.add_feature(cfeature.BORDERS, linewidth=0.4, edgecolor="0.35", zorder=3)
 
-    lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
-    lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
-    Lon, Lat = np.meshgrid(lon_c, lat_c)
-    ok = np.isfinite(mean_grid)
     norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-    scatter = ax.scatter(
-        Lon[ok],
-        Lat[ok],
-        c=mean_grid[ok],
-        s=marker_size,
-        transform=ccrs.PlateCarree(),
-        cmap="RdYlBu_r",
-        norm=norm,
-        edgecolors="none",
-        linewidths=0,
-        alpha=0.95,
-        zorder=2,
-    )
+    style_l = style.lower()
+    if style_l == "smooth":
+        plot_lon_e, plot_lat_e, plot_grid = smooth_mean_field(
+            lon_edges,
+            lat_edges,
+            mean_grid,
+            fine_deg=fine_deg,
+            smooth_sigma_deg=smooth_sigma_deg,
+            max_gap_deg=max_gap_deg,
+        )
+        mappable = ax.pcolormesh(
+            plot_lon_e,
+            plot_lat_e,
+            plot_grid,
+            transform=ccrs.PlateCarree(),
+            cmap="RdYlBu_r",
+            norm=norm,
+            shading="auto",
+            zorder=2,
+            alpha=0.92,
+        )
+        render_note = "smoothed blend"
+    else:
+        lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
+        lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
+        Lon, Lat = np.meshgrid(lon_c, lat_c)
+        ok = np.isfinite(mean_grid)
+        mappable = ax.scatter(
+            Lon[ok],
+            Lat[ok],
+            c=mean_grid[ok],
+            s=marker_size,
+            transform=ccrs.PlateCarree(),
+            cmap="RdYlBu_r",
+            norm=norm,
+            edgecolors="none",
+            linewidths=0,
+            alpha=0.95,
+            zorder=2,
+        )
+        render_note = "bin-center dots"
+
     try:
         ax.add_feature(Nightshade(t0.replace(tzinfo=None), alpha=0.18), zorder=4)
     except Exception:
@@ -271,7 +369,7 @@ def plot_tid_average_map(
         gl.top_labels = False
         gl.right_labels = False
 
-    cbar = fig.colorbar(scatter, ax=ax, shrink=0.72, pad=0.03, extend="both")
+    cbar = fig.colorbar(mappable, ax=ax, shrink=0.72, pad=0.03, extend="both")
     cbar.set_label(r"Mean $\Delta$TEC (TECU)", fontsize=11)
 
     proj_note = "Mollweide" if use_mollweide else "Plate Carrée"
@@ -279,7 +377,7 @@ def plot_tid_average_map(
     dlon = float(np.diff(lon_edges[:2])[0]) if lon_edges.size > 1 else 0.0
     title = (
         f"GNSS differential TEC (TID) — {minutes_label(t0, t1)} average"
-        f"  ({proj_note}, {dlat:g}°×{dlon:g}° bins)\n"
+        f"  ({proj_note}, {dlat:g}°×{dlon:g}° bins, {render_note})\n"
         f"{t0:%Y-%m-%d %H:%M}–{t1:%H:%M} UT  ·  "
         f"{n_points:,} pierce points → {n_cells:,} grid cells"
     )
@@ -287,8 +385,8 @@ def plot_tid_average_map(
     fig.text(
         0.02,
         0.02,
-        "Mean of pierce-point ΔTEC in lat/lon bins as large dots.  "
-        "Equal-area Mollweide for wide maps (less polar stretch).  "
+        "Mean pierce-point ΔTEC in lat/lon bins; smooth style interpolates "
+        "and blurs neighboring cells.  Equal-area Mollweide for wide maps.  "
         "Color scale centered at 0 (RdYlBu_r).",
         fontsize=8,
         color="0.35",
@@ -357,7 +455,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--marker-size",
         type=float,
         default=36.0,
-        help="Scatter marker size for averaged grid cells (matplotlib s)",
+        help="Scatter marker size when --style dots (matplotlib s)",
+    )
+    p.add_argument(
+        "--style",
+        choices=("smooth", "dots"),
+        default="smooth",
+        help="smooth = blended field (default); dots = discrete bin markers",
+    )
+    p.add_argument(
+        "--fine-deg",
+        type=float,
+        default=0.5,
+        help="Fine grid spacing (deg) used for smooth blending",
+    )
+    p.add_argument(
+        "--smooth-sigma",
+        type=float,
+        default=1.5,
+        help="Gaussian blur sigma in degrees for --style smooth",
+    )
+    p.add_argument(
+        "--max-gap-deg",
+        type=float,
+        default=4.5,
+        help="Do not fill smooth color farther than this from a filled bin",
     )
     p.add_argument(
         "--outdir",
@@ -413,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         bin_tag = f"{args.dlat:g}x{args.dlon:g}deg"
         out_path = (
             args.outdir
-            / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.region}.png"
+            / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.style}_{args.region}.png"
         )
 
     written = plot_tid_average_map(
@@ -429,6 +551,10 @@ def main(argv: list[str] | None = None) -> int:
         vmin=args.vmin,
         vmax=args.vmax,
         marker_size=args.marker_size,
+        style=args.style,
+        fine_deg=args.fine_deg,
+        smooth_sigma_deg=args.smooth_sigma,
+        max_gap_deg=args.max_gap_deg,
     )
     print(f"Wrote {written}")
     return 0

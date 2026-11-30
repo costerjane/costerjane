@@ -42,7 +42,32 @@ def test_average_on_grid() -> None:
     print("average_on_grid OK", float(mean[lat_i, lon_i]))
 
 
+def test_smooth_mean_field() -> None:
+    lon_e = np.arange(-180.0, 181.0, 3.0)
+    lat_e = np.arange(-90.0, 91.0, 3.0)
+    mean = np.full((lat_e.size - 1, lon_e.size - 1), np.nan)
+    # Put a compact patch of values near (40N, 100W).
+    lat_i = int(np.searchsorted(lat_e, 40.0, side="right") - 1)
+    lon_i = int(np.searchsorted(lon_e, -100.0, side="right") - 1)
+    mean[lat_i - 1 : lat_i + 2, lon_i - 1 : lon_i + 2] = 0.1
+    mean[lat_i, lon_i] = 0.2
+    fine_lon, fine_lat, sm = tid.smooth_mean_field(
+        lon_e,
+        lat_e,
+        mean,
+        fine_deg=1.0,
+        smooth_sigma_deg=1.0,
+        max_gap_deg=4.0,
+    )
+    assert sm.shape == (fine_lat.size - 1, fine_lon.size - 1)
+    assert np.isfinite(sm).sum() > 0
+    # Far from the patch should stay empty.
+    assert not np.isfinite(sm[0, 0])
+    print("smooth_mean_field OK", int(np.isfinite(sm).sum()))
+
+
 if __name__ == "__main__":
     test_window_doy_bounds()
     test_average_on_grid()
+    test_smooth_mean_field()
     print("all tests passed")
