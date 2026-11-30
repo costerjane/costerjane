@@ -136,8 +136,8 @@ def load_window(
 def average_on_grid(
     points: np.ndarray,
     *,
-    dlat: float = 3.0,
-    dlon: float = 3.0,
+    dlat: float = 2.0,
+    dlon: float = 2.0,
     min_count: int = 3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Mean-average dTEC on a regular lat/lon grid.
@@ -193,7 +193,7 @@ def smooth_mean_field(
     *,
     fine_deg: float = 0.5,
     smooth_sigma_deg: float = 1.5,
-    max_gap_deg: float = 4.5,
+    max_gap_deg: float = 3.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Interpolate coarse bin means onto a finer grid and lightly blur.
 
@@ -266,7 +266,7 @@ def plot_tid_average_map(
     style: str = "smooth",
     fine_deg: float = 0.5,
     smooth_sigma_deg: float = 1.5,
-    max_gap_deg: float = 4.5,
+    max_gap_deg: float = 3.5,
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
@@ -429,8 +429,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="Averaging window length in minutes (default 5)",
     )
-    p.add_argument("--dlat", type=float, default=3.0, help="Latitude bin size (deg)")
-    p.add_argument("--dlon", type=float, default=3.0, help="Longitude bin size (deg)")
+    p.add_argument("--dlat", type=float, default=2.0, help="Latitude bin size (deg)")
+    p.add_argument("--dlon", type=float, default=2.0, help="Longitude bin size (deg)")
     p.add_argument(
         "--min-count",
         type=int,
@@ -478,7 +478,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-gap-deg",
         type=float,
-        default=4.5,
+        default=3.5,
         help="Do not fill smooth color farther than this from a filled bin",
     )
     p.add_argument(
