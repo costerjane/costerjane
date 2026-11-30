@@ -24,6 +24,7 @@ import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import h5py
 import matplotlib.pyplot as plt
+import matplotlib.path as mpath
 import numpy as np
 from cartopy.feature.nightshade import Nightshade
 from matplotlib.colors import TwoSlopeNorm
@@ -235,17 +236,97 @@ def smooth_mean_field(
     return lon_e, lat_e, interp
 
 
-def _extent_for_region(region: str) -> list[float] | None:
+FOUR_VIEWS = ("global", "conus", "npolar", "spolar")
+
+
+def _normalize_region(region: str) -> str:
     region = region.lower()
-    if region in ("global", "globe", "world"):
-        return None
-    if region in ("conus", "usa", "us"):
-        return [-130.0, -60.0, 20.0, 55.0]
-    if region in ("americas", "america"):
-        return [-170.0, -30.0, -60.0, 75.0]
-    if region in ("nh", "north"):
-        return [-180.0, 180.0, 0.0, 90.0]
+    aliases = {
+        "globe": "global",
+        "world": "global",
+        "usa": "conus",
+        "us": "conus",
+        "america": "americas",
+        "nh": "npolar",
+        "north": "npolar",
+        "np": "npolar",
+        "arctic": "npolar",
+        "sh": "spolar",
+        "south": "spolar",
+        "sp": "spolar",
+        "antarctic": "spolar",
+    }
+    return aliases.get(region, region)
+
+
+def _map_layout(
+    region: str, central_longitude: float
+) -> tuple[object, list[float] | None, str, tuple[float, float], bool]:
+    """Return projection, extent, short projection label, figsize, draw_labels."""
+    region = _normalize_region(region)
+    if region in ("global", "americas"):
+        return (
+            ccrs.Mollweide(central_longitude=central_longitude),
+            None,
+            "Mollweide",
+            (16.0, 9.0),
+            False,
+        )
+    if region == "conus":
+        return (
+            ccrs.PlateCarree(central_longitude=central_longitude),
+            [-130.0, -60.0, 20.0, 55.0],
+            "Plate Carrée",
+            (14.0, 8.0),
+            True,
+        )
+    if region == "npolar":
+        # Looking down on the North Pole; outer rim near 20°N.
+        # Note: cartopy 0.26 pcolormesh breaks with central_longitude=-90 here,
+        # so keep the default (0°) pole orientation.
+        _ = central_longitude
+        return (
+            ccrs.NorthPolarStereo(),
+            [-180.0, 180.0, 20.0, 90.0],
+            "North Polar Stereo",
+            (10.0, 10.0),
+            False,
+        )
+    if region == "spolar":
+        # Looking down on the South Pole; outer rim near 20°S.
+        _ = central_longitude
+        return (
+            ccrs.SouthPolarStereo(),
+            [-180.0, 180.0, -90.0, -20.0],
+            "South Polar Stereo",
+            (10.0, 10.0),
+            False,
+        )
     raise ValueError(f"Unknown region {region!r}")
+
+
+def _subset_grid_to_extent(
+    lon_edges: np.ndarray,
+    lat_edges: np.ndarray,
+    mean_grid: np.ndarray,
+    extent: list[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Clip the binned grid to ``[lon0, lon1, lat0, lat1]`` for polar plots."""
+    lon0, lon1, lat0, lat1 = extent
+    i0 = max(0, int(np.searchsorted(lon_edges, lon0, side="left") - 1))
+    i1 = min(len(lon_edges) - 1, int(np.searchsorted(lon_edges, lon1, side="right")))
+    j0 = max(0, int(np.searchsorted(lat_edges, lat0, side="left") - 1))
+    j1 = min(len(lat_edges) - 1, int(np.searchsorted(lat_edges, lat1, side="right")))
+    if i1 <= i0 or j1 <= j0:
+        return lon_edges, lat_edges, mean_grid
+    return lon_edges[i0 : i1 + 1], lat_edges[j0 : j1 + 1], mean_grid[j0:j1, i0:i1]
+
+
+def _add_circular_boundary(ax) -> None:
+    """Clip a polar-stereo axes to a circular map frame."""
+    theta = np.linspace(0, 2 * np.pi, 361)
+    verts = np.vstack([np.sin(theta), np.cos(theta)]).T
+    ax.set_boundary(mpath.Path(verts * 0.5 + 0.5), transform=ax.transAxes)
 
 
 def plot_tid_average_map(
@@ -258,7 +339,7 @@ def plot_tid_average_map(
     n_points: int,
     n_cells: int,
     out_path: Path,
-    region: str = "americas",
+    region: str = "global",
     vmin: float = -0.2,
     vmax: float = 0.2,
     central_longitude: float = -90.0,
@@ -270,48 +351,51 @@ def plot_tid_average_map(
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
-    Wide views (global / Americas / NH) use equal-area Mollweide so high
-    latitudes are not artificially stretched.  CONUS stays Plate Carrée.
+    Views
+    -----
+    - ``global`` / ``americas``: equal-area Mollweide
+    - ``conus``: Plate Carrée regional zoom
+    - ``npolar`` / ``spolar``: geographic polar stereographic (looking down)
 
-    ``style="smooth"`` (default) interpolates bin means onto a finer grid
-    and Gaussian-blurs so neighboring cells blend.  ``style="dots"`` keeps
-    discrete scatter markers at bin centers.
+    ``style="dots"`` draws filled lat/lon bins that tile.  ``style="smooth"``
+    interpolates and blurs neighboring cells.
     """
-    region_l = region.lower()
-    use_mollweide = region_l in (
-        "global",
-        "globe",
-        "world",
-        "americas",
-        "america",
-        "nh",
-        "north",
+    _ = marker_size  # CLI compatibility; tiled / smooth styles ignore it
+    region_l = _normalize_region(region)
+    projection, extent, proj_note, figsize, draw_labels = _map_layout(
+        region_l, central_longitude
     )
-    extent = _extent_for_region(region)
-    if use_mollweide:
-        projection = ccrs.Mollweide(central_longitude=central_longitude)
-        figsize = (16, 9)
-    else:
-        projection = ccrs.PlateCarree(central_longitude=central_longitude)
-        figsize = (14, 8)
+
+    plot_lon_e, plot_lat_e, plot_grid = lon_edges, lat_edges, mean_grid
+    if region_l in ("npolar", "spolar") and extent is not None:
+        plot_lon_e, plot_lat_e, plot_grid = _subset_grid_to_extent(
+            lon_edges, lat_edges, mean_grid, extent
+        )
+        # Drop the singular polar-cap row that breaks cartopy GeoQuadMesh.
+        if region_l == "npolar" and plot_lat_e[-1] >= 89.999:
+            plot_lat_e = plot_lat_e[:-1]
+            plot_grid = plot_grid[:-1, :]
+        if region_l == "spolar" and plot_lat_e[0] <= -89.999:
+            plot_lat_e = plot_lat_e[1:]
+            plot_grid = plot_grid[1:, :]
 
     fig, ax = plt.subplots(figsize=figsize, subplot_kw={"projection": projection})
-    if use_mollweide:
-        # Mollweide: full globe centered on the Americas (or chosen lon).
-        # Regional set_extent is unreliable on this projection.
+    if extent is None:
         ax.set_global()
-    elif extent is not None:
-        ax.set_extent(extent, crs=ccrs.PlateCarree())
     else:
-        ax.set_global()
+        ax.set_extent(extent, crs=ccrs.PlateCarree())
+    if region_l in ("npolar", "spolar"):
+        _add_circular_boundary(ax)
 
     ax.add_feature(cfeature.LAND, facecolor="0.88", zorder=0)
     ax.add_feature(cfeature.OCEAN, facecolor="0.95", zorder=0)
-    ax.coastlines(resolution="50m", linewidth=0.6, color="0.2", zorder=3)
+    coast_res = "110m" if region_l in ("npolar", "spolar") else "50m"
+    ax.coastlines(resolution=coast_res, linewidth=0.6, color="0.2", zorder=3)
     ax.add_feature(cfeature.BORDERS, linewidth=0.4, edgecolor="0.35", zorder=3)
 
     norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
     style_l = style.lower()
+    plot_data = np.ma.masked_invalid(plot_grid)
     if style_l == "smooth":
         plot_lon_e, plot_lat_e, plot_grid = smooth_mean_field(
             lon_edges,
@@ -321,10 +405,15 @@ def plot_tid_average_map(
             smooth_sigma_deg=smooth_sigma_deg,
             max_gap_deg=max_gap_deg,
         )
+        if region_l in ("npolar", "spolar") and extent is not None:
+            plot_lon_e, plot_lat_e, plot_grid = _subset_grid_to_extent(
+                plot_lon_e, plot_lat_e, plot_grid, extent
+            )
+        plot_data = np.ma.masked_invalid(plot_grid)
         mappable = ax.pcolormesh(
             plot_lon_e,
             plot_lat_e,
-            plot_grid,
+            plot_data,
             transform=ccrs.PlateCarree(),
             cmap="RdYlBu_r",
             norm=norm,
@@ -336,11 +425,10 @@ def plot_tid_average_map(
     else:
         # Filled lat/lon rectangles so neighboring bins touch and fully
         # cover each cell (scatter marker size cannot do this in map coords).
-        # edgecolors="face" + antialiased=False avoids hairline gaps between tiles.
         mappable = ax.pcolormesh(
-            lon_edges,
-            lat_edges,
-            mean_grid,
+            plot_lon_e,
+            plot_lat_e,
+            plot_data,
             transform=ccrs.PlateCarree(),
             cmap="RdYlBu_r",
             norm=norm,
@@ -360,20 +448,19 @@ def plot_tid_average_map(
         pass
 
     gl = ax.gridlines(
-        draw_labels=not use_mollweide,
+        draw_labels=draw_labels,
         linewidth=0.4,
         color="0.5",
         alpha=0.6,
         linestyle="--",
     )
-    if not use_mollweide:
+    if draw_labels:
         gl.top_labels = False
         gl.right_labels = False
 
     cbar = fig.colorbar(mappable, ax=ax, shrink=0.72, pad=0.03, extend="both")
     cbar.set_label(r"Mean $\Delta$TEC (TECU)", fontsize=11)
 
-    proj_note = "Mollweide" if use_mollweide else "Plate Carrée"
     dlat = float(np.diff(lat_edges[:2])[0]) if lat_edges.size > 1 else 0.0
     dlon = float(np.diff(lon_edges[:2])[0]) if lon_edges.size > 1 else 0.0
     title = (
@@ -386,8 +473,8 @@ def plot_tid_average_map(
     fig.text(
         0.02,
         0.02,
-        "Mean pierce-point ΔTEC in lat/lon bins; smooth style interpolates "
-        "and blurs neighboring cells.  Equal-area Mollweide for wide maps.  "
+        "Mean pierce-point ΔTEC in lat/lon bins.  "
+        "Global: Mollweide; CONUS: Plate Carrée; poles: geographic polar stereo.  "
         "Color scale centered at 0 (RdYlBu_r).",
         fontsize=8,
         color="0.35",
@@ -448,9 +535,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vmax", type=float, default=0.2)
     p.add_argument(
         "--region",
-        choices=("americas", "conus", "global", "nh"),
+        choices=("americas", "conus", "global", "npolar", "spolar", "nh", "sh"),
         default="global",
-        help="Map extent (global/americas/nh use Mollweide)",
+        help="Map view: global/americas (Mollweide), conus, npolar, spolar",
+    )
+    p.add_argument(
+        "--all-views",
+        action="store_true",
+        help="Write all four views: global, conus, npolar, spolar",
     )
     p.add_argument(
         "--marker-size",
@@ -529,35 +621,36 @@ def main(argv: list[str] | None = None) -> int:
         f"{n_cells:,} filled cells"
     )
 
-    if args.out is not None:
-        out_path = args.out
-    else:
-        stamp = f"{t0:%Y%m%d_%H%M}-{t1:%H%M}"
-        bin_tag = f"{args.dlat:g}x{args.dlon:g}deg"
-        out_path = (
-            args.outdir
-            / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.style}_{args.region}.png"
+    regions = list(FOUR_VIEWS) if args.all_views else [_normalize_region(args.region)]
+    stamp = f"{t0:%Y%m%d_%H%M}-{t1:%H%M}"
+    bin_tag = f"{args.dlat:g}x{args.dlon:g}deg"
+    for region in regions:
+        if args.out is not None and not args.all_views:
+            out_path = args.out
+        else:
+            out_path = (
+                args.outdir
+                / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.style}_{region}.png"
+            )
+        written = plot_tid_average_map(
+            lon_edges,
+            lat_edges,
+            mean_grid,
+            t0=t0,
+            t1=t1,
+            n_points=len(points),
+            n_cells=n_cells,
+            out_path=out_path,
+            region=region,
+            vmin=args.vmin,
+            vmax=args.vmax,
+            marker_size=args.marker_size,
+            style=args.style,
+            fine_deg=args.fine_deg,
+            smooth_sigma_deg=args.smooth_sigma,
+            max_gap_deg=args.max_gap_deg,
         )
-
-    written = plot_tid_average_map(
-        lon_edges,
-        lat_edges,
-        mean_grid,
-        t0=t0,
-        t1=t1,
-        n_points=len(points),
-        n_cells=n_cells,
-        out_path=out_path,
-        region=args.region,
-        vmin=args.vmin,
-        vmax=args.vmax,
-        marker_size=args.marker_size,
-        style=args.style,
-        fine_deg=args.fine_deg,
-        smooth_sigma_deg=args.smooth_sigma,
-        max_gap_deg=args.max_gap_deg,
-    )
-    print(f"Wrote {written}")
+        print(f"Wrote {written}")
     return 0
 
 
