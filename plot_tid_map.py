@@ -334,25 +334,20 @@ def plot_tid_average_map(
         )
         render_note = "smoothed blend"
     else:
-        lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
-        lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
-        Lon, Lat = np.meshgrid(lon_c, lat_c)
-        ok = np.isfinite(mean_grid)
-        mappable = ax.scatter(
-            Lon[ok],
-            Lat[ok],
-            c=mean_grid[ok],
-            s=marker_size,
-            marker="s",
+        # Filled lat/lon rectangles so neighboring bins touch and fully
+        # cover each cell (scatter marker size cannot do this in map coords).
+        mappable = ax.pcolormesh(
+            lon_edges,
+            lat_edges,
+            mean_grid,
             transform=ccrs.PlateCarree(),
             cmap="RdYlBu_r",
             norm=norm,
-            edgecolors="none",
-            linewidths=0,
-            alpha=0.95,
+            shading="flat",
             zorder=2,
+            alpha=0.95,
         )
-        render_note = "bin-center squares"
+        render_note = "filled square bins"
 
     try:
         ax.add_feature(Nightshade(t0.replace(tzinfo=None), alpha=0.18), zorder=4)
@@ -462,7 +457,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--style",
         choices=("smooth", "dots"),
         default="dots",
-        help="dots = discrete square bin markers (default); smooth = blended field",
+        help="dots = filled square bins that tile/touch (default); smooth = blended field",
     )
     p.add_argument(
         "--fine-deg",
