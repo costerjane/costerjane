@@ -263,7 +263,7 @@ def plot_tid_average_map(
     vmax: float = 0.2,
     central_longitude: float = -90.0,
     marker_size: float = 36.0,
-    style: str = "smooth",
+    style: str = "dots",
     fine_deg: float = 0.5,
     smooth_sigma_deg: float = 1.5,
     max_gap_deg: float = 2.5,
@@ -460,8 +460,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--style",
         choices=("smooth", "dots"),
-        default="smooth",
-        help="smooth = blended field (default); dots = discrete bin markers",
+        default="dots",
+        help="dots = discrete bin markers (default); smooth = blended field",
     )
     p.add_argument(
         "--fine-deg",
