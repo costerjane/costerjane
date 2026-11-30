@@ -336,6 +336,7 @@ def plot_tid_average_map(
     else:
         # Filled lat/lon rectangles so neighboring bins touch and fully
         # cover each cell (scatter marker size cannot do this in map coords).
+        # edgecolors="face" + antialiased=False avoids hairline gaps between tiles.
         mappable = ax.pcolormesh(
             lon_edges,
             lat_edges,
@@ -345,8 +346,12 @@ def plot_tid_average_map(
             norm=norm,
             shading="flat",
             zorder=2,
-            alpha=0.95,
+            alpha=1.0,
+            linewidth=0,
+            antialiased=False,
+            rasterized=True,
         )
+        mappable.set_edgecolor("face")
         render_note = "filled square bins"
 
     try:
