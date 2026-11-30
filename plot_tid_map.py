@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Plot a single 5-minute averaged differential-TEC (TID) map.
+"""Plot averaged differential-TEC (TID) maps and optional time-range movies.
 
 Reads the large GNSS TID HDF5 product used by the legacy notebook
 (``tecs`` rows: day-of-year fraction, lat, lon, dTEC, …) without loading
 the full file into memory.  Points inside one UT window are binned onto a
 regular lat/lon grid and averaged (mean) per cell.
 
-Example
--------
-python plot_tid_map.py \\
-  --hdf5 data/tid/tid_doy174.h5 \\
-  --year 2026 --doy 174 --time 16:35 --minutes 5
+Examples
+--------
+Single window, all four views::
+
+    python plot_tid_map.py --hdf5 data/tid/tid_doy174.h5 \\
+      --year 2026 --doy 174 --time 16:35 --minutes 5 --all-views
+
+First half of day as movies (enter start/end yourself)::
+
+    python plot_tid_map.py --hdf5 data/tid/tid_doy174.h5 \\
+      --year 2026 --doy 174 --start 00:00 --end 12:00 \\
+      --minutes 5 --step-minutes 5 --all-views --movie
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -348,6 +357,7 @@ def plot_tid_average_map(
     fine_deg: float = 0.5,
     smooth_sigma_deg: float = 1.5,
     max_gap_deg: float = 2.5,
+    dpi: float = 120.0,
 ) -> Path:
     """Draw and save one averaged dTEC map.
 
@@ -481,7 +491,7 @@ def plot_tid_average_map(
     )
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=160, facecolor="white", bbox_inches="tight")
+    fig.savefig(out_path, dpi=dpi, facecolor="white", bbox_inches="tight")
     plt.close(fig)
     return out_path
 
@@ -493,9 +503,95 @@ def minutes_label(t0: dt.datetime, t1: dt.datetime) -> str:
     return f"{mins:.1f}-min"
 
 
+def iter_window_starts(
+    year: int,
+    doy: int,
+    start: dt.time,
+    end: dt.time,
+    step_minutes: float,
+) -> list[dt.time]:
+    """Return UT window-start times in ``[start, end)`` stepped by ``step_minutes``."""
+    if step_minutes <= 0:
+        raise ValueError("step_minutes must be positive")
+    day0 = dt.datetime(year, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(days=doy - 1)
+    t = day0 + dt.timedelta(
+        hours=start.hour, minutes=start.minute, seconds=start.second
+    )
+    t_end = day0 + dt.timedelta(
+        hours=end.hour, minutes=end.minute, seconds=end.second
+    )
+    if t_end <= t:
+        raise ValueError(f"end time {end.isoformat()} must be after start {start.isoformat()}")
+    step = dt.timedelta(minutes=step_minutes)
+    starts: list[dt.time] = []
+    while t < t_end:
+        starts.append(t.timetz().replace(tzinfo=dt.timezone.utc))
+        t = t + step
+    return starts
+
+
+def write_movie_from_frames(
+    frame_paths: list[Path],
+    out_mp4: Path,
+    *,
+    fps: float = 8.0,
+) -> Path:
+    """Assemble ordered PNG frames into an H.264 MP4 with ffmpeg."""
+    if not frame_paths:
+        raise ValueError("No frames to assemble")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg not found on PATH")
+
+    out_mp4 = Path(out_mp4)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    list_file = out_mp4.with_suffix(".ffconcat.txt")
+    # concat demuxer with explicit durations keeps timing stable
+    lines = ["ffconcat version 1.0\n"]
+    dur = 1.0 / float(fps)
+    for frame in frame_paths:
+        lines.append(f"file '{frame.resolve()}'\n")
+        lines.append(f"duration {dur:.6f}\n")
+    # Repeat last frame without duration for concat demuxer requirements.
+    lines.append(f"file '{frame_paths[-1].resolve()}'\n")
+    list_file.write_text("".join(lines))
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(list_file),
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-vsync",
+        "vfr",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-movflags",
+        "+faststart",
+        str(out_mp4),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg failed ({proc.returncode}): {proc.stderr[-2000:]}"
+        )
+    list_file.unlink(missing_ok=True)
+    return out_mp4
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Map one 5-minute averaged differential-TEC (TID) window."
+        description=(
+            "Map averaged differential-TEC (TID) windows. "
+            "Use --time for one frame, or --start/--end for a time series / movie."
+        )
     )
     p.add_argument(
         "--hdf5",
@@ -508,8 +604,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--time",
         type=parse_hhmm,
-        default=parse_hhmm("16:35"),
-        help="Window start UT as HH:MM (default 16:35)",
+        default=None,
+        help="Single-window start UT as HH:MM (ignored if --start/--end given)",
+    )
+    p.add_argument(
+        "--start",
+        type=parse_hhmm,
+        default=None,
+        help="First window-start UT (HH:MM) for a time range",
+    )
+    p.add_argument(
+        "--end",
+        type=parse_hhmm,
+        default=None,
+        help="End of range UT (HH:MM); window starts run while start < end",
+    )
+    p.add_argument(
+        "--step-minutes",
+        type=float,
+        default=None,
+        help="Advance between window starts (default: same as --minutes)",
     )
     p.add_argument(
         "--minutes",
@@ -578,13 +692,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--outdir",
         type=Path,
         default=DEFAULT_OUTDIR,
-        help="Output directory for PNG",
+        help="Output directory for PNG / MP4 products",
+    )
+    p.add_argument(
+        "--frames-dir",
+        type=Path,
+        default=None,
+        help="Directory for movie frames (default: <outdir>/tid_frames/<run>)",
     )
     p.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="Explicit output PNG path (overrides --outdir naming)",
+        help="Explicit output PNG path for a single frame (not for ranges)",
+    )
+    p.add_argument(
+        "--movie",
+        action="store_true",
+        help="After a time range, assemble one MP4 per view with ffmpeg",
+    )
+    p.add_argument(
+        "--fps",
+        type=float,
+        default=8.0,
+        help="Movie frames per second (default 8)",
+    )
+    p.add_argument(
+        "--dpi",
+        type=float,
+        default=120.0,
+        help="Figure DPI (default 120; use ~100 for faster movies)",
     )
     return p
 
@@ -596,61 +733,131 @@ def main(argv: list[str] | None = None) -> int:
         print(f"HDF5 not found: {hdf5}", file=sys.stderr)
         return 1
 
-    doy0, doy1, t0, t1 = window_doy_bounds(
-        args.year, args.doy, args.time, args.minutes
-    )
-    print(
-        f"Window {t0:%Y-%m-%d %H:%M:%S} – {t1:%H:%M:%S} UT  "
-        f"(DOY {doy0:.6f}–{doy1:.6f})"
-    )
-    points = load_window(hdf5, doy0, doy1, dtec_abs_max=args.dtec_abs_max)
-    print(f"Pierce points in window (after outlier cut): {len(points):,}")
-    if len(points) == 0:
-        print("No data in this window.", file=sys.stderr)
-        return 2
-
-    lon_edges, lat_edges, mean_grid, count_grid = average_on_grid(
-        points,
-        dlat=args.dlat,
-        dlon=args.dlon,
-        min_count=args.min_count,
-    )
-    n_cells = int(np.isfinite(mean_grid).sum())
-    print(
-        f"Grid {args.dlat}°×{args.dlon}° with ≥{args.min_count} pts/cell: "
-        f"{n_cells:,} filled cells"
-    )
+    step = args.step_minutes if args.step_minutes is not None else args.minutes
+    if args.start is not None or args.end is not None:
+        if args.start is None or args.end is None:
+            print("Provide both --start and --end for a time range.", file=sys.stderr)
+            return 2
+        starts = iter_window_starts(
+            args.year, args.doy, args.start, args.end, step
+        )
+    else:
+        start_time = args.time if args.time is not None else parse_hhmm("16:35")
+        starts = [start_time]
 
     regions = list(FOUR_VIEWS) if args.all_views else [_normalize_region(args.region)]
-    stamp = f"{t0:%Y%m%d_%H%M}-{t1:%H%M}"
     bin_tag = f"{args.dlat:g}x{args.dlon:g}deg"
-    for region in regions:
-        if args.out is not None and not args.all_views:
-            out_path = args.out
-        else:
-            out_path = (
-                args.outdir
-                / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.style}_{region}.png"
-            )
-        written = plot_tid_average_map(
-            lon_edges,
-            lat_edges,
-            mean_grid,
-            t0=t0,
-            t1=t1,
-            n_points=len(points),
-            n_cells=n_cells,
-            out_path=out_path,
-            region=region,
-            vmin=args.vmin,
-            vmax=args.vmax,
-            marker_size=args.marker_size,
-            style=args.style,
-            fine_deg=args.fine_deg,
-            smooth_sigma_deg=args.smooth_sigma,
-            max_gap_deg=args.max_gap_deg,
+    range_mode = len(starts) > 1 or args.movie
+
+    # Calendar date label for this DOY (for folders / movie names).
+    day0 = dt.datetime(args.year, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(
+        days=args.doy - 1
+    )
+    date_tag = day0.strftime("%Y%m%d")
+    if range_mode:
+        end_label = (
+            args.end.strftime("%H%M")
+            if args.end is not None
+            else starts[-1].strftime("%H%M")
         )
-        print(f"Wrote {written}")
+        run_tag = (
+            f"{date_tag}_"
+            f"{starts[0].strftime('%H%M')}-{end_label}_"
+            f"{args.minutes:g}min"
+        )
+        frames_root = args.frames_dir or (args.outdir / "tid_frames" / run_tag)
+        frames_root.mkdir(parents=True, exist_ok=True)
+    else:
+        frames_root = args.outdir
+        run_tag = ""
+
+    frames_by_region: dict[str, list[Path]] = {r: [] for r in regions}
+    print(
+        f"Processing {len(starts)} window start(s); "
+        f"avg={args.minutes:g} min; step={step:g} min; views={regions}"
+    )
+
+    for i, start_time in enumerate(starts):
+        doy0, doy1, t0, t1 = window_doy_bounds(
+            args.year, args.doy, start_time, args.minutes
+        )
+        points = load_window(hdf5, doy0, doy1, dtec_abs_max=args.dtec_abs_max)
+        lon_edges, lat_edges, mean_grid, _count = average_on_grid(
+            points,
+            dlat=args.dlat,
+            dlon=args.dlon,
+            min_count=args.min_count,
+        )
+        n_cells = int(np.isfinite(mean_grid).sum())
+        print(
+            f"[{i + 1}/{len(starts)}] {t0:%H:%M}–{t1:%H:%M} UT  "
+            f"n={len(points):,}  cells={n_cells:,}",
+            flush=True,
+        )
+
+        stamp = f"{t0:%Y%m%d_%H%M}-{t1:%H%M}"
+        for region in regions:
+            if (
+                not range_mode
+                and args.out is not None
+                and not args.all_views
+                and len(starts) == 1
+            ):
+                out_path = args.out
+            elif range_mode:
+                out_path = (
+                    frames_root
+                    / region
+                    / f"frame_{i:04d}_{stamp}_{bin_tag}_{args.style}_{region}.png"
+                )
+            else:
+                out_path = (
+                    args.outdir
+                    / f"tid_dtec_{stamp}_{args.minutes:g}min_avg_{bin_tag}_{args.style}_{region}.png"
+                )
+            written = plot_tid_average_map(
+                lon_edges,
+                lat_edges,
+                mean_grid,
+                t0=t0,
+                t1=t1,
+                n_points=len(points),
+                n_cells=n_cells,
+                out_path=out_path,
+                region=region,
+                vmin=args.vmin,
+                vmax=args.vmax,
+                marker_size=args.marker_size,
+                style=args.style,
+                fine_deg=args.fine_deg,
+                smooth_sigma_deg=args.smooth_sigma,
+                max_gap_deg=args.max_gap_deg,
+                dpi=args.dpi,
+            )
+            frames_by_region[region].append(written)
+
+    if args.movie:
+        if len(starts) < 2:
+            print(
+                "Warning: --movie with a single window still writes a 1-frame MP4.",
+                file=sys.stderr,
+            )
+        for region, frames in frames_by_region.items():
+            if not frames:
+                continue
+            end_label = (
+                args.end.strftime("%H%M")
+                if args.end is not None
+                else starts[-1].strftime("%H%M")
+            )
+            mp4_name = (
+                f"tid_dtec_{date_tag}_"
+                f"{starts[0].strftime('%H%M')}-{end_label}_"
+                f"{args.minutes:g}min_{bin_tag}_{args.style}_{region}.mp4"
+            )
+            mp4_path = args.outdir / mp4_name
+            written = write_movie_from_frames(frames, mp4_path, fps=args.fps)
+            print(f"Wrote movie {written}  ({len(frames)} frames @ {args.fps:g} fps)")
     return 0
 
 

@@ -42,6 +42,19 @@ def test_average_on_grid() -> None:
     print("average_on_grid OK", float(mean[lat_i, lon_i]))
 
 
+def test_iter_window_starts() -> None:
+    starts = tid.iter_window_starts(
+        2026, 174, tid.parse_hhmm("00:00"), tid.parse_hhmm("00:20"), 5.0
+    )
+    assert [s.strftime("%H:%M") for s in starts] == [
+        "00:00",
+        "00:05",
+        "00:10",
+        "00:15",
+    ]
+    print("iter_window_starts OK", len(starts))
+
+
 def test_smooth_mean_field() -> None:
     lon_e = np.arange(-180.0, 181.0, 3.0)
     lat_e = np.arange(-90.0, 91.0, 3.0)
@@ -69,5 +82,6 @@ def test_smooth_mean_field() -> None:
 if __name__ == "__main__":
     test_window_doy_bounds()
     test_average_on_grid()
+    test_iter_window_starts()
     test_smooth_mean_field()
     print("all tests passed")
