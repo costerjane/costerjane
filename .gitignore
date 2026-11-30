@@ -2,6 +2,9 @@ data/*.hdf5
 data/*.h5
 data/*.nc
 data/*.csv
+data/tid/*.bin
+data/tid/*.h5
+data/tid/tid_data_download.bin
 .venv/
 __pycache__/
 *.pyc
