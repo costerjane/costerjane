@@ -196,37 +196,63 @@ def plot_tid_average_map(
     vmin: float = -0.2,
     vmax: float = 0.2,
     central_longitude: float = -90.0,
+    marker_size: float = 55.0,
 ) -> Path:
-    """Draw and save one averaged dTEC map."""
+    """Draw and save one averaged dTEC map.
+
+    Wide views (global / Americas / NH) use equal-area Mollweide so high
+    latitudes are not artificially stretched.  CONUS stays Plate Carrée.
+    Filled cells are drawn as large scatter dots (not tiny pcolormesh tiles).
+    """
+    region_l = region.lower()
+    use_mollweide = region_l in (
+        "global",
+        "globe",
+        "world",
+        "americas",
+        "america",
+        "nh",
+        "north",
+    )
     extent = _extent_for_region(region)
-    if extent is None:
+    if use_mollweide:
         projection = ccrs.Mollweide(central_longitude=central_longitude)
+        figsize = (16, 9)
     else:
         projection = ccrs.PlateCarree(central_longitude=central_longitude)
+        figsize = (14, 8)
 
-    fig, ax = plt.subplots(
-        figsize=(14, 8) if extent is not None else (16, 9),
-        subplot_kw={"projection": projection},
-    )
-    if extent is None:
+    fig, ax = plt.subplots(figsize=figsize, subplot_kw={"projection": projection})
+    if use_mollweide:
+        # Mollweide: full globe centered on the Americas (or chosen lon).
+        # Regional set_extent is unreliable on this projection.
         ax.set_global()
-    else:
+    elif extent is not None:
         ax.set_extent(extent, crs=ccrs.PlateCarree())
+    else:
+        ax.set_global()
 
     ax.add_feature(cfeature.LAND, facecolor="0.88", zorder=0)
     ax.add_feature(cfeature.OCEAN, facecolor="0.95", zorder=0)
     ax.coastlines(resolution="50m", linewidth=0.6, color="0.2", zorder=3)
     ax.add_feature(cfeature.BORDERS, linewidth=0.4, edgecolor="0.35", zorder=3)
 
+    lon_c = 0.5 * (lon_edges[:-1] + lon_edges[1:])
+    lat_c = 0.5 * (lat_edges[:-1] + lat_edges[1:])
+    Lon, Lat = np.meshgrid(lon_c, lat_c)
+    ok = np.isfinite(mean_grid)
     norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-    mesh = ax.pcolormesh(
-        lon_edges,
-        lat_edges,
-        mean_grid,
+    scatter = ax.scatter(
+        Lon[ok],
+        Lat[ok],
+        c=mean_grid[ok],
+        s=marker_size,
         transform=ccrs.PlateCarree(),
         cmap="RdYlBu_r",
         norm=norm,
-        shading="flat",
+        edgecolors="none",
+        linewidths=0,
+        alpha=0.95,
         zorder=2,
     )
     try:
@@ -235,16 +261,23 @@ def plot_tid_average_map(
         pass
 
     gl = ax.gridlines(
-        draw_labels=True, linewidth=0.4, color="0.5", alpha=0.6, linestyle="--"
+        draw_labels=not use_mollweide,
+        linewidth=0.4,
+        color="0.5",
+        alpha=0.6,
+        linestyle="--",
     )
-    gl.top_labels = False
-    gl.right_labels = False
+    if not use_mollweide:
+        gl.top_labels = False
+        gl.right_labels = False
 
-    cbar = fig.colorbar(mesh, ax=ax, shrink=0.72, pad=0.03, extend="both")
+    cbar = fig.colorbar(scatter, ax=ax, shrink=0.72, pad=0.03, extend="both")
     cbar.set_label(r"Mean $\Delta$TEC (TECU)", fontsize=11)
 
+    proj_note = "Mollweide" if use_mollweide else "Plate Carrée"
     title = (
-        f"GNSS differential TEC (TID) — {minutes_label(t0, t1)} average\n"
+        f"GNSS differential TEC (TID) — {minutes_label(t0, t1)} average"
+        f"  ({proj_note})\n"
         f"{t0:%Y-%m-%d %H:%M}–{t1:%H:%M} UT  ·  "
         f"{n_points:,} pierce points → {n_cells:,} grid cells"
     )
@@ -252,9 +285,9 @@ def plot_tid_average_map(
     fig.text(
         0.02,
         0.02,
-        "Mean of pierce-point ΔTEC in lat/lon bins.  "
-        "Color scale centered at 0 (RdYlBu_r).  "
-        "Nightshade at window start.",
+        "Mean of pierce-point ΔTEC in lat/lon bins as large dots.  "
+        "Equal-area Mollweide for wide maps (less polar stretch).  "
+        "Color scale centered at 0 (RdYlBu_r).",
         fontsize=8,
         color="0.35",
     )
@@ -315,8 +348,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--region",
         choices=("americas", "conus", "global", "nh"),
-        default="americas",
-        help="Map extent",
+        default="global",
+        help="Map extent (global/americas/nh use Mollweide)",
+    )
+    p.add_argument(
+        "--marker-size",
+        type=float,
+        default=55.0,
+        help="Scatter marker size for averaged grid cells (matplotlib s)",
     )
     p.add_argument(
         "--outdir",
@@ -383,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         region=args.region,
         vmin=args.vmin,
         vmax=args.vmax,
+        marker_size=args.marker_size,
     )
     print(f"Wrote {written}")
     return 0
